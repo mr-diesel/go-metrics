@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mr-diesel/go-metrics/internal/agent"
+	"github.com/mr-diesel/go-metrics/internal/config"
 )
 
 type agentMetrics struct {
@@ -66,6 +67,19 @@ func main() {
 	pollSeconds := flag.Int64("p", 2, "poll interval in seconds")
 	reportSeconds := flag.Int64("r", 10, "report interval in seconds")
 	flag.Parse()
+
+	err := config.ApplyEnvToFlag("ADDRESS", "a")
+	if err != nil {
+		log.Fatal(err)
+	}
+	err = config.ApplyEnvToFlag("POLL_INTERVAL", "p")
+	if err != nil {
+		log.Fatal(err)
+	}
+	err = config.ApplyEnvToFlag("REPORT_INTERVAL", "r")
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	const maxIntervalSeconds = math.MaxInt64 / int64(time.Second)
 	if *pollSeconds <= 0 || *pollSeconds > maxIntervalSeconds {
