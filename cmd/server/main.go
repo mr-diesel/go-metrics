@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"log"
+	"log/slog"
 	"net/http"
 
 	"github.com/mr-diesel/go-metrics/internal/config"
@@ -11,6 +12,8 @@ import (
 )
 
 func main() {
+	logger := slog.Default()
+
 	addr := flag.String("a", "localhost:8080", "HTTP server address")
 	flag.Parse()
 
@@ -22,7 +25,9 @@ func main() {
 	storage := repository.NewMemStorage()
 	metricsHandler := handler.NewHandler(storage)
 
-	err = http.ListenAndServe(*addr, metricsHandler)
+	logger.Info("Starting server", "addr", *addr)
+
+	err = http.ListenAndServe(*addr, handler.WithRequestLogging(metricsHandler, logger))
 	if err != nil {
 		log.Fatal(err)
 	}
