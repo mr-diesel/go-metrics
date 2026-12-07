@@ -1,12 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
-	"strconv"
 	"time"
 
 	models "github.com/mr-diesel/go-metrics/internal/model"
@@ -34,8 +34,8 @@ func sendCounters(ctx context.Context, baseURL string, counters map[string]int64
 	sentCounters := make(map[string]int64)
 	var sendErrors []error
 	for name, value := range counters {
-		rawValue := strconv.FormatInt(value, 10)
-		err := SendMetric(ctx, baseURL, models.Counter, name, rawValue)
+		metric := models.Metrics{ID: name, MType: models.Counter, Delta: &value}
+		err := SendMetric(ctx, baseURL, metric)
 		if err != nil {
 			sendErrors = append(sendErrors, fmt.Errorf("send counter %s: %w", name, err))
 			if ctx.Err() != nil {
@@ -51,8 +51,8 @@ func sendCounters(ctx context.Context, baseURL string, counters map[string]int64
 func sendGauges(ctx context.Context, baseURL string, gauges map[string]float64) error {
 	var sendErrors []error
 	for name, value := range gauges {
-		rawValue := strconv.FormatFloat(value, 'g', -1, 64)
-		err := SendMetric(ctx, baseURL, models.Gauge, name, rawValue)
+		metric := models.Metrics{ID: name, MType: models.Gauge, Value: &value}
+		err := SendMetric(ctx, baseURL, metric)
 		if err != nil {
 			sendErrors = append(sendErrors, fmt.Errorf("send gauge %s: %w", name, err))
 			if ctx.Err() != nil {
@@ -63,13 +63,17 @@ func sendGauges(ctx context.Context, baseURL string, gauges map[string]float64) 
 	return errors.Join(sendErrors...)
 }
 
-func SendMetric(ctx context.Context, baseURL, metricType, name, value string) error {
-	endpoint := fmt.Sprintf("%s/update/%s/%s/%s", baseURL, metricType, url.PathEscape(name), value)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+func SendMetric(ctx context.Context, baseURL string, metric models.Metrics) error {
+	body, err := json.Marshal(metric)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "text/plain")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/update", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := metricsClient.Do(req)
 	if err != nil {
 		return err

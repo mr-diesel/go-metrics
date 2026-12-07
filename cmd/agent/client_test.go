@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -13,7 +14,31 @@ import (
 	models "github.com/mr-diesel/go-metrics/internal/model"
 )
 
+func newMetricTestServer(t *testing.T, handle func(http.ResponseWriter, *http.Request, models.Metrics)) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/update" {
+			t.Errorf("request = %s %s, want POST /update", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", got)
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		var metric models.Metrics
+		if err := json.NewDecoder(r.Body).Decode(&metric); err != nil {
+			t.Errorf("decode metric: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		handle(w, r, metric)
+	}))
+}
+
 func TestSendMetrics_ReturnsOnlySentCounters(t *testing.T) {
+	const delta int64 = 5
 	tests := []struct {
 		name     string
 		status   int
@@ -21,21 +46,25 @@ func TestSendMetrics_ReturnsOnlySentCounters(t *testing.T) {
 		wantSent map[string]int64
 	}{
 		{"HTTP 500", http.StatusInternalServerError, true, nil},
-		{"HTTP 200", http.StatusOK, false, map[string]int64{models.PollCount: 5}},
+		{"HTTP 200", http.StatusOK, false, map[string]int64{models.PollCount: delta}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				const wantPath = "/update/counter/PollCount/5"
-				if got := r.URL.Path; got != wantPath {
-					t.Errorf("path = %q, want %q", got, wantPath)
+			server := newMetricTestServer(t, func(w http.ResponseWriter, _ *http.Request, metric models.Metrics) {
+				if metric.ID != models.PollCount || metric.MType != models.Counter {
+					t.Errorf("got %s %q, want counter %q", metric.MType, metric.ID, models.PollCount)
+				}
+				if metric.Delta == nil {
+					t.Error("missing counter delta")
+				} else if *metric.Delta != delta {
+					t.Errorf("delta = %d, want %d", *metric.Delta, delta)
 				}
 
 				w.WriteHeader(tt.status)
-			}))
+			})
 			defer server.Close()
 
-			counters := map[string]int64{models.PollCount: 5}
+			counters := map[string]int64{models.PollCount: delta}
 			sentCounters, err := SendMetrics(t.Context(), server.URL, nil, counters)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("SendMetrics returned err = %v, wantErr = %t", err, tt.wantErr)
@@ -43,8 +72,8 @@ func TestSendMetrics_ReturnsOnlySentCounters(t *testing.T) {
 			if !maps.Equal(sentCounters, tt.wantSent) {
 				t.Errorf("sent counters = %v, want %v", sentCounters, tt.wantSent)
 			}
-			if got := counters[models.PollCount]; got != 5 {
-				t.Errorf("input PollCount = %d, want 5", got)
+			if got := counters[models.PollCount]; got != delta {
+				t.Errorf("input PollCount = %d, want %d", got, delta)
 			}
 		})
 	}
@@ -53,7 +82,7 @@ func TestSendMetrics_ReturnsOnlySentCounters(t *testing.T) {
 func TestSendMetrics_RejectsRedirect(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/update/counter/PollCount/5":
+		case "/update":
 			http.Redirect(w, r, "/receipt", http.StatusFound)
 		case "/receipt":
 			t.Errorf("client followed redirect: %s %s", r.Method, r.URL.Path)
@@ -75,25 +104,24 @@ func TestSendMetrics_RejectsRedirect(t *testing.T) {
 	}
 }
 
-func TestSendMetrics_PostsGaugeAsPlainText(t *testing.T) {
+func TestSendMetrics_PostsGaugeAsJSON(t *testing.T) {
+	const wantID = "room/temperature%2F"
+	const wantValue = 12.5
 	var requests int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newMetricTestServer(t, func(w http.ResponseWriter, _ *http.Request, metric models.Metrics) {
 		requests++
-		const wantPath = "/update/gauge/room%2Ftemperature%252F/12.5"
-		if r.Method != http.MethodPost {
-			t.Errorf("method = %q, want %q", r.Method, http.MethodPost)
+		if metric.ID != wantID || metric.MType != models.Gauge {
+			t.Errorf("got %s %q, want gauge %q", metric.MType, metric.ID, wantID)
 		}
-		if got := r.URL.EscapedPath(); got != wantPath {
-			t.Errorf("path = %q, want %q", got, wantPath)
-		}
-		const wantContentType = "text/plain"
-		if got := r.Header.Get("Content-Type"); got != wantContentType {
-			t.Errorf("Content-Type = %q, want %q", got, wantContentType)
+		if metric.Value == nil {
+			t.Error("missing gauge value")
+		} else if *metric.Value != wantValue {
+			t.Errorf("value = %v, want %v", *metric.Value, wantValue)
 		}
 
 		w.WriteHeader(http.StatusOK)
-	}))
-	gauges := map[string]float64{"room/temperature%2F": 12.5}
+	})
+	gauges := map[string]float64{wantID: wantValue}
 	_, err := SendMetrics(t.Context(), server.URL, gauges, nil)
 	server.Close()
 
@@ -107,19 +135,19 @@ func TestSendMetrics_PostsGaugeAsPlainText(t *testing.T) {
 
 func TestSendMetrics_SendsGaugeWhenCounterFails(t *testing.T) {
 	var gaugeReceived, counterReceived bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/update/gauge/Temperature/12.5":
+	server := newMetricTestServer(t, func(w http.ResponseWriter, _ *http.Request, metric models.Metrics) {
+		switch metric.ID {
+		case "Temperature":
 			gaugeReceived = true
 			w.WriteHeader(http.StatusOK)
-		case "/update/counter/PollCount/5":
+		case models.PollCount:
 			counterReceived = true
 			w.WriteHeader(http.StatusInternalServerError)
 		default:
-			t.Errorf("unexpected path %q", r.URL.Path)
+			t.Errorf("unexpected metric %q", metric.ID)
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
+	})
 
 	gauges := map[string]float64{"Temperature": 12.5}
 	counters := map[string]int64{models.PollCount: 5}
@@ -138,21 +166,21 @@ func TestSendMetrics_SendsGaugeWhenCounterFails(t *testing.T) {
 }
 
 func TestSendMetrics_ReturnsSentCountersOnDeadline(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/update/counter/PollCount/5":
+	server := newMetricTestServer(t, func(w http.ResponseWriter, r *http.Request, metric models.Metrics) {
+		switch metric.ID {
+		case models.PollCount:
 			w.WriteHeader(http.StatusOK)
-		case "/update/gauge/Temperature/12.5":
+		case "Temperature":
 			select {
 			case <-r.Context().Done():
 			case <-time.After(time.Second):
 				w.WriteHeader(http.StatusOK)
 			}
 		default:
-			t.Errorf("unexpected path %q", r.URL.Path)
+			t.Errorf("unexpected metric %q", metric.ID)
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
+	})
 	defer server.Close()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)

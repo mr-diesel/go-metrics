@@ -1,12 +1,14 @@
 package handler
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	models "github.com/mr-diesel/go-metrics/internal/model"
 	"github.com/mr-diesel/go-metrics/internal/repository"
 )
 
@@ -96,6 +98,65 @@ func TestNewHandler_UpdateMetric(t *testing.T) {
 			}
 			if got := *spy; got != tt.wantStorage {
 				t.Errorf("storage = %+v, want %+v", got, tt.wantStorage)
+			}
+		})
+	}
+}
+
+func TestNewHandler_JSONRoutes(t *testing.T) {
+	for _, tt := range []struct{ updatePath, valuePath string }{
+		{"/update", "/value/"},
+		{"/update/", "/value"},
+	} {
+		t.Run(tt.updatePath+" then "+tt.valuePath, func(t *testing.T) {
+			h := NewHandler(repository.NewMemStorage())
+			post := func(path, body string) *httptest.ResponseRecorder {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("POST %s: status = %d, want 200", path, rec.Code)
+				}
+				if got := rec.Header().Get("Content-Type"); got != "application/json" {
+					t.Errorf("POST %s: Content-Type = %q, want application/json", path, got)
+				}
+				return rec
+			}
+
+			post(tt.updatePath, `{"id":"Requests","type":"counter","delta":5}`)
+			rec := post(tt.valuePath, `{"id":"Requests","type":"counter"}`)
+			var metric models.Metrics
+			if err := json.Unmarshal(rec.Body.Bytes(), &metric); err != nil {
+				t.Fatal(err)
+			}
+			if metric.ID != "Requests" || metric.MType != models.Counter || metric.Delta == nil || *metric.Delta != 5 {
+				t.Errorf("unexpected counter response: %s", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestNewHandler_RejectsTrailingJSONData(t *testing.T) {
+	tests := []struct{ name, path, body string }{
+		{"update with trailing text", "/update", `{"id":"Requests","type":"counter","delta":8} extra`},
+		{"value with second object", "/value", `{"id":"Requests","type":"counter"} {}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			storage := repository.NewMemStorage()
+			storage.AddCounter("Requests", 5)
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			NewHandler(storage).ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", rec.Code)
+			}
+			if got, ok := storage.GetCounter("Requests"); !ok || got != 5 {
+				t.Errorf("Requests = (%d, %t), want (5, true)", got, ok)
 			}
 		})
 	}

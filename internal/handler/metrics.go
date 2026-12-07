@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"html/template"
 	"io"
@@ -56,8 +57,16 @@ func NewHandler(m Storage) http.Handler {
 
 		w.WriteHeader(http.StatusOK)
 	}
+
+	updateJSON := newUpdateJSONHandler(m)
+	router.Post("/update", updateJSON)
+	router.Post("/update/", updateJSON)
 	router.Post("/update/{type}/{name}/{value}", update)
 	router.Post("/update/{type}/{name}/", update)
+
+	valueJSON := newValueJSONHandler(m)
+	router.Post("/value", valueJSON)
+	router.Post("/value/", valueJSON)
 	router.Get("/value/{type}/{name}", func(w http.ResponseWriter, r *http.Request) {
 		metricType := decodedPathParam(r, "type")
 		name := decodedPathParam(r, "name")
@@ -98,6 +107,109 @@ func NewHandler(m Storage) http.Handler {
 	})
 
 	return router
+}
+
+func decodeMetric(body io.Reader, metric *models.Metrics) error {
+	decoder := json.NewDecoder(body)
+	if err := decoder.Decode(metric); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return errors.New("unexpected data after metric")
+	}
+	return nil
+}
+
+func newUpdateJSONHandler(storage Storage) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var metric models.Metrics
+
+		if err := decodeMetric(r.Body, &metric); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		if metric.ID == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+
+		switch metric.MType {
+		case models.Gauge:
+			if metric.Value == nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			storage.SetGauge(metric.ID, *metric.Value)
+
+		case models.Counter:
+			if metric.Delta == nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			storage.AddCounter(metric.ID, *metric.Delta)
+
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		body, err := json.Marshal(metric)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(body)
+	}
+}
+
+func newValueJSONHandler(storage Storage) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var metric models.Metrics
+
+		if err := decodeMetric(r.Body, &metric); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		if metric.ID == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+
+		switch metric.MType {
+		case models.Gauge:
+			value, ok := storage.GetGauge(metric.ID)
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			metric.Value = &value
+
+		case models.Counter:
+			value, ok := storage.GetCounter(metric.ID)
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			metric.Delta = &value
+
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		body, err := json.Marshal(metric)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(body)
+	}
 }
 
 func routeByEscapedPath(next http.Handler) http.Handler {
