@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -65,19 +66,35 @@ func sendGauges(ctx context.Context, baseURL string, gauges map[string]float64) 
 
 func SendMetric(ctx context.Context, baseURL string, metric models.Metrics) error {
 	body, err := json.Marshal(metric)
+	var b bytes.Buffer
+	gzipWriter := gzip.NewWriter(&b)
 	if err != nil {
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/update", bytes.NewReader(body))
+	_, err = gzipWriter.Write(body)
 	if err != nil {
 		return err
 	}
+
+	err = gzipWriter.Close()
+
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/update", &b)
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set("Content-Encoding", "gzip")
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := metricsClient.Do(req)
 	if err != nil {
 		return err
 	}
+
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("bad status: %s", resp.Status)

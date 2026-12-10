@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	models "github.com/mr-diesel/go-metrics/internal/model"
@@ -35,9 +37,34 @@ type Storage interface {
 	Snapshot() (map[string]float64, map[string]int64)
 }
 
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gzipWriter *gzip.Writer
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !shouldCompress(g.Header().Get("Content-Type")) {
+		return g.ResponseWriter.Write(p)
+	}
+	if g.gzipWriter == nil {
+		g.gzipWriter = gzip.NewWriter(g.ResponseWriter)
+		g.Header().Set("Content-Encoding", "gzip")
+	}
+
+	return g.gzipWriter.Write(p)
+}
+
+func shouldCompress(contentType string) bool {
+	name, _, _ := strings.Cut(contentType, ";")
+
+	return name == "application/json" || name == "text/html"
+}
+
 func NewHandler(m Storage) http.Handler {
 	router := chi.NewRouter()
 	router.Use(routeByEscapedPath)
+	router.Use(decompressRequest)
+	router.Use(compressResponse)
 
 	update := func(w http.ResponseWriter, r *http.Request) {
 		metricType := decodedPathParam(r, "type")
@@ -103,6 +130,7 @@ func NewHandler(m Storage) http.Handler {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
 		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write(page.Bytes())
 	})
 
@@ -217,6 +245,62 @@ func routeByEscapedPath(next http.Handler) http.Handler {
 		chi.RouteContext(r.Context()).RoutePath = r.URL.EscapedPath()
 		next.ServeHTTP(w, r)
 	})
+}
+
+func decompressRequest(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+			reader, err := gzip.NewReader(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			defer reader.Close()
+			r.Body = reader
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func compressResponse(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			rw := &gzipResponseWriter{ResponseWriter: w}
+			next.ServeHTTP(rw, r)
+			if rw.gzipWriter != nil {
+				rw.gzipWriter.Close()
+			}
+
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func acceptsGzip(headerValue string) bool {
+	encodings := strings.Split(headerValue, ",")
+
+	for _, encoding := range encodings {
+		name, param, hasParam := strings.Cut(encoding, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		if !hasParam {
+			return true
+		}
+		nameParam, valueParam, _ := strings.Cut(strings.TrimSpace(param), "=")
+		if !strings.EqualFold(nameParam, "q") {
+			return true
+		}
+		q, err := strconv.ParseFloat(strings.TrimSpace(valueParam), 64)
+		if err == nil && q > 0 && q <= 1 {
+			return true
+		}
+	}
+
+	return false
 }
 
 func decodedPathParam(r *http.Request, key string) string {

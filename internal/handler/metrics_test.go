@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -133,6 +135,78 @@ func TestNewHandler_JSONRoutes(t *testing.T) {
 			}
 			if metric.ID != "Requests" || metric.MType != models.Counter || metric.Delta == nil || *metric.Delta != 5 {
 				t.Errorf("unexpected counter response: %s", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestNewHandler_Gzip(t *testing.T) {
+	const payload = `{"id":"Temperature","type":"gauge","value":12.5}`
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := io.WriteString(writer, payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(NewHandler(repository.NewMemStorage()))
+	defer server.Close()
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	defer client.CloseIdleConnections()
+
+	tests := []struct {
+		name, contentEncoding, acceptEncoding, wantEncoding string
+		body                                                []byte
+	}{
+		{"plain request, gzip response", "", "gzip", "gzip", []byte(payload)},
+		{"gzip request, plain response", "GZIP", "identity", "", compressed.Bytes()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, server.URL+"/update", bytes.NewReader(tt.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept-Encoding", tt.acceptEncoding)
+			if tt.contentEncoding != "" {
+				req.Header.Set("Content-Encoding", tt.contentEncoding)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if got := resp.Header.Get("Content-Type"); got != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", got)
+			}
+			if got := resp.Header.Get("Content-Encoding"); got != tt.wantEncoding {
+				t.Fatalf("Content-Encoding = %q, want %q", got, tt.wantEncoding)
+			}
+			var body io.Reader = resp.Body
+			if tt.wantEncoding == "gzip" {
+				reader, err := gzip.NewReader(resp.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reader.Close()
+				body = reader
+			}
+			data, err := io.ReadAll(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var metric models.Metrics
+			if err := json.Unmarshal(data, &metric); err != nil {
+				t.Fatal(err)
+			}
+			if metric.ID != "Temperature" || metric.MType != models.Gauge || metric.Value == nil || *metric.Value != 12.5 {
+				t.Errorf("unexpected gauge response: %s", data)
 			}
 		})
 	}

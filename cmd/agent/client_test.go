@@ -1,9 +1,11 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -27,8 +29,28 @@ func newMetricTestServer(t *testing.T, handle func(http.ResponseWriter, *http.Re
 			w.WriteHeader(http.StatusUnsupportedMediaType)
 			return
 		}
+		if got := r.Header.Get("Content-Encoding"); got != "gzip" {
+			t.Errorf("Content-Encoding = %q, want gzip", got)
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+
+		reader, err := gzip.NewReader(r.Body)
+		if err != nil {
+			t.Errorf("gzip.NewReader: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer reader.Close()
+
+		body, err := io.ReadAll(reader)
+		if err != nil {
+			t.Errorf("read gzip body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		var metric models.Metrics
-		if err := json.NewDecoder(r.Body).Decode(&metric); err != nil {
+		if err := json.Unmarshal(body, &metric); err != nil {
 			t.Errorf("decode metric: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
