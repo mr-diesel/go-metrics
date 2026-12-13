@@ -7,6 +7,7 @@ import (
 	"errors"
 	"html/template"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -29,10 +30,12 @@ var metricsPage = template.Must(template.New("metrics").Parse(`<!doctype html>
 </body>
 </html>`))
 
+var errInvalidMetric = errors.New("invalid metric")
+
 type Storage interface {
-	SetGauge(name string, value float64)
+	SetGauge(name string, value float64) error
 	GetGauge(name string) (float64, bool)
-	AddCounter(name string, value int64)
+	AddCounter(name string, value int64) error
 	GetCounter(name string) (int64, bool)
 	Snapshot() (map[string]float64, map[string]int64)
 }
@@ -60,13 +63,37 @@ func shouldCompress(contentType string) bool {
 	return name == "application/json" || name == "text/html"
 }
 
-func NewHandler(m Storage) http.Handler {
+func NewHandler(storage Storage) http.Handler {
 	router := chi.NewRouter()
 	router.Use(routeByEscapedPath)
 	router.Use(decompressRequest)
 	router.Use(compressResponse)
 
-	update := func(w http.ResponseWriter, r *http.Request) {
+	update := newUpdateHandler(storage)
+	router.Post("/update/{type}/{name}/{value}", update)
+	router.Post("/update/{type}/{name}/", update)
+
+	updateJSON := newUpdateJSONHandler(storage)
+	router.Post("/update", updateJSON)
+	router.Post("/update/", updateJSON)
+
+	valueJSON := newValueJSONHandler(storage)
+	router.Post("/value", valueJSON)
+	router.Post("/value/", valueJSON)
+
+	router.Get("/value/{type}/{name}", newValueHandler(storage))
+	router.Get("/", newListMetricsHandler(storage))
+
+	return router
+}
+
+func writeStorageError(w http.ResponseWriter, name string, err error) {
+	slog.Error("Failed to save metric", "metric", name, "error", err)
+	w.WriteHeader(http.StatusInternalServerError)
+}
+
+func newUpdateHandler(storage Storage) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		metricType := decodedPathParam(r, "type")
 		name := decodedPathParam(r, "name")
 		rawValue := decodedPathParam(r, "value")
@@ -76,30 +103,27 @@ func NewHandler(m Storage) http.Handler {
 			return
 		}
 
-		err := updateMetric(m, metricType, name, rawValue)
+		err := updateMetric(storage, metricType, name, rawValue)
 		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+			if errors.Is(err, errInvalidMetric) {
+				w.WriteHeader(http.StatusBadRequest)
+			} else {
+				writeStorageError(w, name, err)
+			}
 			return
 		}
 
 		w.WriteHeader(http.StatusOK)
 	}
+}
 
-	updateJSON := newUpdateJSONHandler(m)
-	router.Post("/update", updateJSON)
-	router.Post("/update/", updateJSON)
-	router.Post("/update/{type}/{name}/{value}", update)
-	router.Post("/update/{type}/{name}/", update)
-
-	valueJSON := newValueJSONHandler(m)
-	router.Post("/value", valueJSON)
-	router.Post("/value/", valueJSON)
-	router.Get("/value/{type}/{name}", func(w http.ResponseWriter, r *http.Request) {
+func newValueHandler(storage Storage) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		metricType := decodedPathParam(r, "type")
 		name := decodedPathParam(r, "name")
 		switch metricType {
 		case models.Counter:
-			value, ok := m.GetCounter(name)
+			value, ok := storage.GetCounter(name)
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -107,7 +131,7 @@ func NewHandler(m Storage) http.Handler {
 
 			io.WriteString(w, strconv.FormatInt(value, 10))
 		case models.Gauge:
-			value, ok := m.GetGauge(name)
+			value, ok := storage.GetGauge(name)
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -116,14 +140,16 @@ func NewHandler(m Storage) http.Handler {
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
-	})
+	}
+}
 
-	router.Get("/", func(w http.ResponseWriter, r *http.Request) {
+func newListMetricsHandler(storage Storage) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		var data struct {
 			Gauges   map[string]float64
 			Counters map[string]int64
 		}
-		data.Gauges, data.Counters = m.Snapshot()
+		data.Gauges, data.Counters = storage.Snapshot()
 
 		var page bytes.Buffer
 		if err := metricsPage.Execute(&page, data); err != nil {
@@ -132,9 +158,7 @@ func NewHandler(m Storage) http.Handler {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write(page.Bytes())
-	})
-
-	return router
+	}
 }
 
 func decodeMetric(body io.Reader, metric *models.Metrics) error {
@@ -168,14 +192,20 @@ func newUpdateJSONHandler(storage Storage) http.HandlerFunc {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			storage.SetGauge(metric.ID, *metric.Value)
+			if err := storage.SetGauge(metric.ID, *metric.Value); err != nil {
+				writeStorageError(w, metric.ID, err)
+				return
+			}
 
 		case models.Counter:
 			if metric.Delta == nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			storage.AddCounter(metric.ID, *metric.Delta)
+			if err := storage.AddCounter(metric.ID, *metric.Delta); err != nil {
+				writeStorageError(w, metric.ID, err)
+				return
+			}
 
 		default:
 			w.WriteHeader(http.StatusBadRequest)
@@ -309,22 +339,21 @@ func decodedPathParam(r *http.Request, key string) string {
 	return value
 }
 
-func updateMetric(m Storage, metricType, name, rawValue string) error {
+func updateMetric(storage Storage, metricType, name, rawValue string) error {
 	switch metricType {
 	case models.Gauge:
 		value, err := strconv.ParseFloat(rawValue, 64)
 		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
-			return errors.New("invalid gauge value")
+			return errInvalidMetric
 		}
-		m.SetGauge(name, value)
+		return storage.SetGauge(name, value)
 	case models.Counter:
 		value, err := strconv.ParseInt(rawValue, 10, 64)
 		if err != nil {
-			return err
+			return errInvalidMetric
 		}
-		m.AddCounter(name, value)
+		return storage.AddCounter(name, value)
 	default:
-		return errors.New("unknown metric type")
+		return errInvalidMetric
 	}
-	return nil
 }

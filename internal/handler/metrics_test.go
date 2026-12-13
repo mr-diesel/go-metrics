@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,12 +20,15 @@ type storageSpy struct {
 	gaugeValue   float64
 	counterName  string
 	counterValue int64
+	writeErr     error
 }
 
-func (s *storageSpy) SetGauge(name string, value float64) {
+func (s *storageSpy) SetGauge(name string, value float64) error {
 	s.gaugeName = name
 	s.gaugeValue = value
+	return s.writeErr
 }
+
 func (s *storageSpy) GetGauge(name string) (float64, bool) {
 	if s.gaugeName == name {
 		return s.gaugeValue, true
@@ -33,9 +37,10 @@ func (s *storageSpy) GetGauge(name string) (float64, bool) {
 	return 0, false
 }
 
-func (s *storageSpy) AddCounter(name string, value int64) {
+func (s *storageSpy) AddCounter(name string, value int64) error {
 	s.counterName = name
 	s.counterValue = value
+	return s.writeErr
 }
 
 func (s *storageSpy) GetCounter(name string) (int64, bool) {
@@ -100,6 +105,30 @@ func TestNewHandler_UpdateMetric(t *testing.T) {
 			}
 			if got := *spy; got != tt.wantStorage {
 				t.Errorf("storage = %+v, want %+v", got, tt.wantStorage)
+			}
+		})
+	}
+}
+
+func TestNewHandler_StorageError(t *testing.T) {
+	tests := []struct {
+		name, path, contentType, body string
+	}{
+		{"gauge in URL", "/update/gauge/Temperature/12.5", "text/plain", ""},
+		{"counter in URL", "/update/counter/Requests/5", "text/plain", ""},
+		{"gauge in JSON", "/update", "application/json", `{"id":"Temperature","type":"gauge","value":12.5}`},
+		{"counter in JSON", "/update", "application/json", `{"id":"Requests","type":"counter","delta":5}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spy := &storageSpy{writeErr: errors.New("failed to write snapshot")}
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body))
+			req.Header.Set("Content-Type", tt.contentType)
+			rec := httptest.NewRecorder()
+			NewHandler(spy).ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusInternalServerError {
+				t.Errorf("status = %d, want 500", rec.Code)
 			}
 		})
 	}
