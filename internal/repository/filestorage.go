@@ -2,12 +2,41 @@ package repository
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	models "github.com/mr-diesel/go-metrics/internal/model"
 )
+
+func NewFileStorage(fileStoragePath string, storeInterval time.Duration, restore bool, logger *slog.Logger) (*MemStorage, error) {
+	storage := NewMemStorage()
+	if restore {
+		err := storage.Load(fileStoragePath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+
+	if storeInterval > 0 {
+		ticker := time.NewTicker(storeInterval)
+		go func() {
+			for range ticker.C {
+				err := storage.Save(fileStoragePath)
+				if err != nil {
+					logger.Error("Failed to save metrics", "error", err)
+				}
+			}
+		}()
+	} else {
+		storage.EnableSyncSave(fileStoragePath)
+	}
+
+	return storage, nil
+}
 
 func (m *MemStorage) Save(filename string) error {
 	gauges, counters := m.Snapshot()
@@ -96,11 +125,4 @@ func (m *MemStorage) restoreSnapshot(data []byte) error {
 	m.mu.Unlock()
 
 	return nil
-}
-
-func (m *MemStorage) saveIfNeededLocked() error {
-	if m.syncFilePath == "" {
-		return nil
-	}
-	return saveSnapshot(m.syncFilePath, m.gauges, m.counters)
 }

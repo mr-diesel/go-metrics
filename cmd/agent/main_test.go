@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -38,7 +39,7 @@ func TestRunReports_SendsGaugesWhileCounterIsSlow(t *testing.T) {
 	// Stop between the second and third reports, before the per-request timeout.
 	ctx, cancel := context.WithTimeout(t.Context(), 2*interval+interval/2)
 	defer cancel()
-	metrics.runReports(ctx, server.URL, interval)
+	metrics.runReports(ctx, server.URL, interval, slog.Default())
 	server.Close()
 
 	for _, name := range []string{models.PollCount, gaugeName} {

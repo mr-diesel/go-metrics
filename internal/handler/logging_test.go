@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func TestWithRequestLogging(t *testing.T) {
@@ -21,14 +23,20 @@ func TestWithRequestLogging(t *testing.T) {
 		io.WriteString(w, "abc")
 	})
 
-	req := httptest.NewRequest(http.MethodPost, "/metrics?name=Alloc", nil)
+	const route = "/metrics/{name}"
+	router := chi.NewRouter()
+	router.Use(WithRequestLogging(logger))
+	router.Post(route, next)
+
+	req := httptest.NewRequest(http.MethodPost, "/metrics/Alloc?unit=bytes", nil)
 	rec := httptest.NewRecorder()
-	WithRequestLogging(next, logger).ServeHTTP(rec, req)
+	router.ServeHTTP(rec, req)
 
 	var entry struct {
 		Level    string
 		Method   string
 		URI      string
+		Route    string
 		Duration time.Duration
 		Status   int
 		Size     int
@@ -41,6 +49,9 @@ func TestWithRequestLogging(t *testing.T) {
 	}
 	if entry.Method != req.Method || entry.URI != req.RequestURI {
 		t.Errorf("logged request = %s %s, want %s %s", entry.Method, entry.URI, req.Method, req.RequestURI)
+	}
+	if entry.Route != route {
+		t.Errorf("route = %q, want %q", entry.Route, route)
 	}
 	if entry.Duration < delay {
 		t.Errorf("duration = %v, want at least %v", entry.Duration, delay)

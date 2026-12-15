@@ -2,7 +2,6 @@ package handler
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -15,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/mr-diesel/go-metrics/internal/compress"
 	models "github.com/mr-diesel/go-metrics/internal/model"
 )
 
@@ -42,17 +42,24 @@ type Storage interface {
 
 type gzipResponseWriter struct {
 	http.ResponseWriter
-	gzipWriter *gzip.Writer
+	gzipWriter io.WriteCloser
+}
+
+func (g *gzipResponseWriter) WriteHeader(statusCode int) {
+	if !shouldCompress(g.Header().Get("Content-Type")) {
+		g.ResponseWriter.WriteHeader(statusCode)
+
+		return
+	}
+	g.initGzipWriter()
+	g.ResponseWriter.WriteHeader(statusCode)
 }
 
 func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 	if !shouldCompress(g.Header().Get("Content-Type")) {
 		return g.ResponseWriter.Write(p)
 	}
-	if g.gzipWriter == nil {
-		g.gzipWriter = gzip.NewWriter(g.ResponseWriter)
-		g.Header().Set("Content-Encoding", "gzip")
-	}
+	g.initGzipWriter()
 
 	return g.gzipWriter.Write(p)
 }
@@ -63,17 +70,27 @@ func shouldCompress(contentType string) bool {
 	return name == "application/json" || name == "text/html"
 }
 
-func NewHandler(storage Storage) http.Handler {
+func (g *gzipResponseWriter) initGzipWriter() {
+	if g.gzipWriter == nil {
+		g.gzipWriter = compress.NewCompressWriter(g.ResponseWriter)
+
+		g.Header().Del("Content-Length")
+		g.Header().Set("Content-Encoding", "gzip")
+	}
+}
+
+func NewHandler(storage Storage, logger *slog.Logger) http.Handler {
 	router := chi.NewRouter()
+	router.Use(WithRequestLogging(logger))
 	router.Use(routeByEscapedPath)
 	router.Use(decompressRequest)
 	router.Use(compressResponse)
 
-	update := newUpdateHandler(storage)
+	update := newUpdateHandler(storage, logger)
 	router.Post("/update/{type}/{name}/{value}", update)
 	router.Post("/update/{type}/{name}/", update)
 
-	updateJSON := newUpdateJSONHandler(storage)
+	updateJSON := newUpdateJSONHandler(storage, logger)
 	router.Post("/update", updateJSON)
 	router.Post("/update/", updateJSON)
 
@@ -87,12 +104,12 @@ func NewHandler(storage Storage) http.Handler {
 	return router
 }
 
-func writeStorageError(w http.ResponseWriter, name string, err error) {
-	slog.Error("Failed to save metric", "metric", name, "error", err)
+func writeStorageError(w http.ResponseWriter, name string, err error, logger *slog.Logger) {
+	logger.Error("Failed to save metric", "metric", name, "error", err)
 	w.WriteHeader(http.StatusInternalServerError)
 }
 
-func newUpdateHandler(storage Storage) http.HandlerFunc {
+func newUpdateHandler(storage Storage, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		metricType := decodedPathParam(r, "type")
 		name := decodedPathParam(r, "name")
@@ -108,7 +125,7 @@ func newUpdateHandler(storage Storage) http.HandlerFunc {
 			if errors.Is(err, errInvalidMetric) {
 				w.WriteHeader(http.StatusBadRequest)
 			} else {
-				writeStorageError(w, name, err)
+				writeStorageError(w, name, err, logger)
 			}
 			return
 		}
@@ -172,7 +189,7 @@ func decodeMetric(body io.Reader, metric *models.Metrics) error {
 	return nil
 }
 
-func newUpdateJSONHandler(storage Storage) http.HandlerFunc {
+func newUpdateJSONHandler(storage Storage, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var metric models.Metrics
 
@@ -193,7 +210,7 @@ func newUpdateJSONHandler(storage Storage) http.HandlerFunc {
 				return
 			}
 			if err := storage.SetGauge(metric.ID, *metric.Value); err != nil {
-				writeStorageError(w, metric.ID, err)
+				writeStorageError(w, metric.ID, err, logger)
 				return
 			}
 
@@ -203,9 +220,15 @@ func newUpdateJSONHandler(storage Storage) http.HandlerFunc {
 				return
 			}
 			if err := storage.AddCounter(metric.ID, *metric.Delta); err != nil {
-				writeStorageError(w, metric.ID, err)
+				writeStorageError(w, metric.ID, err, logger)
 				return
 			}
+			value, ok := storage.GetCounter(metric.ID)
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			metric.Delta = &value
 
 		default:
 			w.WriteHeader(http.StatusBadRequest)
@@ -280,7 +303,7 @@ func routeByEscapedPath(next http.Handler) http.Handler {
 func decompressRequest(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
-			reader, err := gzip.NewReader(r.Body)
+			reader, err := compress.NewDecompressReader(r.Body)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return

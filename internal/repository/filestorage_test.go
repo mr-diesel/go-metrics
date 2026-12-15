@@ -1,10 +1,78 @@
 package repository
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
+
+func TestNewFileStorage_Restore(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "metrics.json")
+	logger := slog.New(slog.DiscardHandler)
+	storage, err := NewFileStorage(filename, 0, true, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.SetGauge("Temperature", 12.5); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.AddCounter("Requests", 5); err != nil {
+		t.Fatal(err)
+	}
+
+	restored, err := NewFileStorage(filename, 0, true, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := restored.GetGauge("Temperature"); !ok || got != 12.5 {
+		t.Errorf("Temperature = %g, exists = %t, want 12.5, true", got, ok)
+	}
+	if got, ok := restored.GetCounter("Requests"); !ok || got != 5 {
+		t.Errorf("Requests = %d, exists = %t, want 5, true", got, ok)
+	}
+
+	empty, err := NewFileStorage(filename, 0, false, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gauges, counters := empty.Snapshot()
+	if len(gauges) != 0 || len(counters) != 0 {
+		t.Errorf("restore=false: got gauges %v and counters %v, want empty storage", gauges, counters)
+	}
+}
+
+func TestMemStorage_ConcurrentAddCounter(t *testing.T) {
+	const updates = 20
+	filename := filepath.Join(t.TempDir(), "metrics.json")
+	storage := NewMemStorage()
+	storage.EnableSyncSave(filename)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range updates {
+		wg.Go(func() {
+			<-start
+			if err := storage.AddCounter("Requests", 1); err != nil {
+				t.Errorf("AddCounter: %v", err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	if got, ok := storage.GetCounter("Requests"); !ok || got != updates {
+		t.Errorf("Requests in memory = %d, exists = %t, want %d, true", got, ok, updates)
+	}
+	restored := NewMemStorage()
+	if err := restored.Load(filename); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := restored.GetCounter("Requests"); !ok || got != updates {
+		t.Errorf("Requests after load = %d, exists = %t, want %d, true", got, ok, updates)
+	}
+}
 
 func TestMemStorage_SaveAndLoad(t *testing.T) {
 	storage := NewMemStorage()

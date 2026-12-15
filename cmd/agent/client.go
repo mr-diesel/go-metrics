@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/mr-diesel/go-metrics/internal/compress"
 	models "github.com/mr-diesel/go-metrics/internal/model"
 )
 
@@ -66,24 +66,15 @@ func sendGauges(ctx context.Context, baseURL string, gauges map[string]float64) 
 
 func SendMetric(ctx context.Context, baseURL string, metric models.Metrics) error {
 	body, err := json.Marshal(metric)
-	var b bytes.Buffer
-	gzipWriter := gzip.NewWriter(&b)
+	if err != nil {
+		return err
+	}
+	body, err = compress.Compress(body)
 	if err != nil {
 		return err
 	}
 
-	_, err = gzipWriter.Write(body)
-	if err != nil {
-		return err
-	}
-
-	err = gzipWriter.Close()
-
-	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/update", &b)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/update", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

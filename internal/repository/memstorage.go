@@ -10,23 +10,34 @@ type MemStorage struct {
 	counters     map[string]int64
 	mu           sync.Mutex
 	syncFilePath string
+	writeMu      sync.Mutex
 }
 
 func (m *MemStorage) SetGauge(name string, value float64) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	previous, ok := m.gauges[name]
-	m.gauges[name] = value
-	err := m.saveIfNeededLocked()
-	if err != nil {
-		if ok {
-			m.gauges[name] = previous
-		} else {
-			delete(m.gauges, name)
-		}
+	if m.syncFilePath == "" {
+		m.gauges[name] = value
+		m.mu.Unlock()
+		return nil
 	}
 
-	return err
+	path := m.syncFilePath
+	gauges := maps.Clone(m.gauges)
+	counters := maps.Clone(m.counters)
+	m.mu.Unlock()
+	gauges[name] = value
+	err := saveSnapshot(path, gauges, counters)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.gauges = gauges
+	m.mu.Unlock()
+
+	return nil
 }
 
 func (m *MemStorage) GetGauge(name string) (float64, bool) {
@@ -37,20 +48,30 @@ func (m *MemStorage) GetGauge(name string) (float64, bool) {
 }
 
 func (m *MemStorage) AddCounter(name string, value int64) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	previous, ok := m.counters[name]
-	m.counters[name] += value
-	err := m.saveIfNeededLocked()
-	if err != nil {
-		if ok {
-			m.counters[name] = previous
-		} else {
-			delete(m.counters, name)
-		}
+	if m.syncFilePath == "" {
+		m.counters[name] += value
+		m.mu.Unlock()
+		return nil
 	}
 
-	return err
+	path := m.syncFilePath
+	gauges := maps.Clone(m.gauges)
+	counters := maps.Clone(m.counters)
+	m.mu.Unlock()
+	counters[name] += value
+	err := saveSnapshot(path, gauges, counters)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.counters = counters
+	m.mu.Unlock()
+
+	return nil
 }
 
 func (m *MemStorage) GetCounter(name string) (int64, bool) {
@@ -67,6 +88,8 @@ func (m *MemStorage) Snapshot() (map[string]float64, map[string]int64) {
 }
 
 func (m *MemStorage) EnableSyncSave(filename string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.syncFilePath = filename
 }
 

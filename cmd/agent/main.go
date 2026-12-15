@@ -3,9 +3,10 @@ package main
 import (
 	"context"
 	"flag"
-	"log"
+	"log/slog"
 	"maps"
 	"math"
+	"os"
 	"sync"
 	"time"
 
@@ -44,7 +45,7 @@ func (m *agentMetrics) report(ctx context.Context, baseURL string) error {
 	return err
 }
 
-func (m *agentMetrics) runReports(ctx context.Context, baseURL string, reportInterval time.Duration) {
+func (m *agentMetrics) runReports(ctx context.Context, baseURL string, reportInterval time.Duration, logger *slog.Logger) {
 	ticker := time.NewTicker(reportInterval)
 	defer ticker.Stop()
 	for {
@@ -56,13 +57,15 @@ func (m *agentMetrics) runReports(ctx context.Context, baseURL string, reportInt
 			err := m.report(reportCtx, baseURL)
 			cancel()
 			if err != nil && ctx.Err() == nil {
-				log.Println(err)
+				logger.Error("Failed to send metrics", "error", err)
 			}
 		}
 	}
 }
 
 func main() {
+	logger := slog.Default()
+
 	addr := flag.String("a", "localhost:8080", "HTTP server address")
 	pollSeconds := flag.Int64("p", 2, "poll interval in seconds")
 	reportSeconds := flag.Int64("r", 10, "report interval in seconds")
@@ -70,23 +73,28 @@ func main() {
 
 	err := config.ApplyEnvToFlag("ADDRESS", "a")
 	if err != nil {
-		log.Fatal(err)
+		logger.Error(err.Error())
+		os.Exit(1)
 	}
 	err = config.ApplyEnvToFlag("POLL_INTERVAL", "p")
 	if err != nil {
-		log.Fatal(err)
+		logger.Error(err.Error())
+		os.Exit(1)
 	}
 	err = config.ApplyEnvToFlag("REPORT_INTERVAL", "r")
 	if err != nil {
-		log.Fatal(err)
+		logger.Error(err.Error())
+		os.Exit(1)
 	}
 
 	const maxIntervalSeconds = math.MaxInt64 / int64(time.Second)
 	if *pollSeconds <= 0 || *pollSeconds > maxIntervalSeconds {
-		log.Fatalf("invalid -p=%d: poll interval must be between 1 and %d seconds", *pollSeconds, maxIntervalSeconds)
+		logger.Error("invalid -p: poll interval out of range", "seconds", *pollSeconds, "min", 1, "max", maxIntervalSeconds)
+		os.Exit(1)
 	}
 	if *reportSeconds <= 0 || *reportSeconds > maxIntervalSeconds {
-		log.Fatalf("invalid -r=%d: report interval must be between 1 and %d seconds", *reportSeconds, maxIntervalSeconds)
+		logger.Error("invalid -r: report interval out of range", "seconds", *reportSeconds, "min", 1, "max", maxIntervalSeconds)
+		os.Exit(1)
 	}
 
 	baseURL := "http://" + *addr
@@ -104,5 +112,5 @@ func main() {
 		}
 	}()
 
-	metrics.runReports(context.Background(), baseURL, reportInterval)
+	metrics.runReports(context.Background(), baseURL, reportInterval, logger)
 }

@@ -1,9 +1,7 @@
 package main
 
 import (
-	"errors"
 	"flag"
-	"log"
 	"log/slog"
 	"math"
 	"net/http"
@@ -26,58 +24,48 @@ func main() {
 
 	err := config.ApplyEnvToFlag("ADDRESS", "a")
 	if err != nil {
-		log.Fatal(err)
+		logger.Error(err.Error())
+		os.Exit(1)
 	}
 	err = config.ApplyEnvToFlag("STORE_INTERVAL", "i")
 	if err != nil {
-		log.Fatal(err)
+		logger.Error(err.Error())
+		os.Exit(1)
 	}
 	err = config.ApplyEnvToFlag("FILE_STORAGE_PATH", "f")
 	if err != nil {
-		log.Fatal(err)
+		logger.Error(err.Error())
+		os.Exit(1)
 	}
 	err = config.ApplyEnvToFlag("RESTORE", "r")
 	if err != nil {
-		log.Fatal(err)
+		logger.Error(err.Error())
+		os.Exit(1)
 	}
 
 	const maxIntervalSeconds = math.MaxInt64 / int64(time.Second)
 	if *storeSeconds < 0 || *storeSeconds > maxIntervalSeconds {
-		log.Fatalf("invalid -i: %d", *storeSeconds)
+		logger.Error("invalid -i: store interval out of range", "seconds", *storeSeconds, "min", 0, "max", maxIntervalSeconds)
+		os.Exit(1)
 	}
 	if *fileStoragePath == "" {
-		log.Fatal("file storage path (-f or FILE_STORAGE_PATH) cannot be empty")
+		logger.Error("file storage path (-f or FILE_STORAGE_PATH) cannot be empty")
+		os.Exit(1)
 	}
 
-	storage := repository.NewMemStorage()
-
-	if *restore {
-		err := storage.Load(*fileStoragePath)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Fatal(err)
-		}
+	storage, err := repository.NewFileStorage(*fileStoragePath, time.Duration(*storeSeconds)*time.Second, *restore, logger)
+	if err != nil {
+		logger.Error(err.Error())
+		os.Exit(1)
 	}
 
-	if *storeSeconds > 0 {
-		ticker := time.NewTicker(time.Duration(*storeSeconds) * time.Second)
-		go func() {
-			for range ticker.C {
-				err := storage.Save(*fileStoragePath)
-				if err != nil {
-					logger.Error("Failed to save metrics", "error", err)
-				}
-			}
-		}()
-	} else {
-		storage.EnableSyncSave(*fileStoragePath)
-	}
-
-	metricsHandler := handler.NewHandler(storage)
+	metricsHandler := handler.NewHandler(storage, logger)
 
 	logger.Info("Starting server", "addr", *addr)
 
-	err = http.ListenAndServe(*addr, handler.WithRequestLogging(metricsHandler, logger))
+	err = http.ListenAndServe(*addr, metricsHandler)
 	if err != nil {
-		log.Fatal(err)
+		logger.Error(err.Error())
+		os.Exit(1)
 	}
 }
