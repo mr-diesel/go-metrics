@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -12,38 +13,38 @@ import (
 )
 
 func TestRunReports_SendsGaugesWhileCounterIsSlow(t *testing.T) {
-	const (
-		interval    = 250 * time.Millisecond
-		counterPath = "/update/counter/PollCount/5"
-		gaugePath   = "/update/gauge/Temperature/12.5"
-	)
+	const interval = 250 * time.Millisecond
+	const gaugeName = "Temperature"
 	metrics := &agentMetrics{
-		gauges:   map[string]float64{"Temperature": 12.5},
+		gauges:   map[string]float64{gaugeName: 12.5},
 		counters: map[string]int64{models.PollCount: 5},
 	}
 	var mu sync.Mutex
 	requests := make(map[string]int)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newMetricTestServer(t, func(w http.ResponseWriter, r *http.Request, metric models.Metrics) {
 		mu.Lock()
-		requests[r.URL.Path]++
+		requests[metric.ID]++
 		mu.Unlock()
 
-		if r.URL.Path == counterPath {
+		if metric.ID == models.PollCount {
+			if metric.Delta == nil || *metric.Delta != 5 {
+				t.Error("each report should send the pending PollCount of 5")
+			}
 			<-r.Context().Done()
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-	}))
+	})
 
 	// Stop between the second and third reports, before the per-request timeout.
 	ctx, cancel := context.WithTimeout(t.Context(), 2*interval+interval/2)
 	defer cancel()
-	metrics.runReports(ctx, server.URL, interval)
+	metrics.runReports(ctx, server.URL, interval, slog.Default())
 	server.Close()
 
-	for _, path := range []string{counterPath, gaugePath} {
-		if got := requests[path]; got != 2 {
-			t.Errorf("requests to %s = %d, want 2", path, got)
+	for _, name := range []string{models.PollCount, gaugeName} {
+		if got := requests[name]; got != 2 {
+			t.Errorf("requests for %s = %d, want 2", name, got)
 		}
 	}
 }
@@ -76,17 +77,17 @@ func TestReport_DeductsPollCountAfterGaugeError(t *testing.T) {
 		counters: map[string]int64{models.PollCount: 5},
 	}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/update/gauge/Temperature/12.5":
+	server := newMetricTestServer(t, func(w http.ResponseWriter, _ *http.Request, metric models.Metrics) {
+		switch metric.ID {
+		case "Temperature":
 			w.WriteHeader(http.StatusInternalServerError)
-		case "/update/counter/PollCount/5":
+		case models.PollCount:
 			w.WriteHeader(http.StatusOK)
 		default:
-			t.Errorf("unexpected path %q", r.URL.Path)
+			t.Errorf("unexpected metric %q", metric.ID)
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
+	})
 	defer server.Close()
 
 	if err := metrics.report(t.Context(), server.URL); err == nil {

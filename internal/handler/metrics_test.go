@@ -1,26 +1,38 @@
 package handler
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
+	models "github.com/mr-diesel/go-metrics/internal/model"
 	"github.com/mr-diesel/go-metrics/internal/repository"
 )
+
+var testLogger = slog.New(slog.DiscardHandler)
 
 type storageSpy struct {
 	gaugeName    string
 	gaugeValue   float64
 	counterName  string
 	counterValue int64
+	writeErr     error
 }
 
-func (s *storageSpy) SetGauge(name string, value float64) {
+func (s *storageSpy) SetGauge(name string, value float64) error {
 	s.gaugeName = name
 	s.gaugeValue = value
+	return s.writeErr
 }
+
 func (s *storageSpy) GetGauge(name string) (float64, bool) {
 	if s.gaugeName == name {
 		return s.gaugeValue, true
@@ -29,9 +41,10 @@ func (s *storageSpy) GetGauge(name string) (float64, bool) {
 	return 0, false
 }
 
-func (s *storageSpy) AddCounter(name string, value int64) {
+func (s *storageSpy) AddCounter(name string, value int64) error {
 	s.counterName = name
 	s.counterValue = value
+	return s.writeErr
 }
 
 func (s *storageSpy) GetCounter(name string) (int64, bool) {
@@ -77,7 +90,7 @@ func TestNewHandler_UpdateMetric(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			spy := &storageSpy{}
-			h := NewHandler(spy)
+			h := NewHandler(spy, testLogger)
 			req := httptest.NewRequest(tt.method, tt.path, nil)
 			req.Header.Set("Content-Type", "text/plain")
 			rec := httptest.NewRecorder()
@@ -101,12 +114,176 @@ func TestNewHandler_UpdateMetric(t *testing.T) {
 	}
 }
 
+func TestNewHandler_StorageError(t *testing.T) {
+	tests := []struct {
+		name, path, contentType, body string
+	}{
+		{"gauge in URL", "/update/gauge/Temperature/12.5", "text/plain", ""},
+		{"counter in URL", "/update/counter/Requests/5", "text/plain", ""},
+		{"gauge in JSON", "/update", "application/json", `{"id":"Temperature","type":"gauge","value":12.5}`},
+		{"counter in JSON", "/update", "application/json", `{"id":"Requests","type":"counter","delta":5}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spy := &storageSpy{writeErr: errors.New("failed to write snapshot")}
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body))
+			req.Header.Set("Content-Type", tt.contentType)
+			rec := httptest.NewRecorder()
+			NewHandler(spy, testLogger).ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusInternalServerError {
+				t.Errorf("status = %d, want 500", rec.Code)
+			}
+		})
+	}
+}
+
+func TestNewHandler_JSONRoutes(t *testing.T) {
+	for _, tt := range []struct{ updatePath, valuePath string }{
+		{"/update", "/value/"},
+		{"/update/", "/value"},
+	} {
+		t.Run(tt.updatePath+" then "+tt.valuePath, func(t *testing.T) {
+			h := NewHandler(repository.NewMemStorage(), testLogger)
+			post := func(path, body string) *httptest.ResponseRecorder {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("POST %s: status = %d, want 200", path, rec.Code)
+				}
+				if got := rec.Header().Get("Content-Type"); got != "application/json" {
+					t.Errorf("POST %s: Content-Type = %q, want application/json", path, got)
+				}
+				return rec
+			}
+
+			post(tt.updatePath, `{"id":"Requests","type":"counter","delta":5}`)
+			rec := post(tt.valuePath, `{"id":"Requests","type":"counter"}`)
+			var metric models.Metrics
+			if err := json.Unmarshal(rec.Body.Bytes(), &metric); err != nil {
+				t.Fatal(err)
+			}
+			if metric.ID != "Requests" || metric.MType != models.Counter || metric.Delta == nil || *metric.Delta != 5 {
+				t.Errorf("unexpected counter response: %s", rec.Body.String())
+			}
+
+			rec = post(tt.updatePath, `{"id":"Requests","type":"counter","delta":5}`)
+			metric = models.Metrics{}
+			if err := json.Unmarshal(rec.Body.Bytes(), &metric); err != nil {
+				t.Fatal(err)
+			}
+			if metric.ID != "Requests" || metric.MType != models.Counter || metric.Delta == nil || *metric.Delta != 10 {
+				t.Errorf("unexpected counter response: %s", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestNewHandler_Gzip(t *testing.T) {
+	const payload = `{"id":"Temperature","type":"gauge","value":12.5}`
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := io.WriteString(writer, payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(NewHandler(repository.NewMemStorage(), testLogger))
+	defer server.Close()
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	defer client.CloseIdleConnections()
+
+	tests := []struct {
+		name, contentEncoding, acceptEncoding, wantEncoding string
+		body                                                []byte
+	}{
+		{"plain request, gzip response", "", "gzip", "gzip", []byte(payload)},
+		{"gzip request, plain response", "GZIP", "identity", "", compressed.Bytes()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, server.URL+"/update", bytes.NewReader(tt.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept-Encoding", tt.acceptEncoding)
+			if tt.contentEncoding != "" {
+				req.Header.Set("Content-Encoding", tt.contentEncoding)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if got := resp.Header.Get("Content-Type"); got != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", got)
+			}
+			if got := resp.Header.Get("Content-Encoding"); got != tt.wantEncoding {
+				t.Fatalf("Content-Encoding = %q, want %q", got, tt.wantEncoding)
+			}
+			var body io.Reader = resp.Body
+			if tt.wantEncoding == "gzip" {
+				reader, err := gzip.NewReader(resp.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reader.Close()
+				body = reader
+			}
+			data, err := io.ReadAll(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var metric models.Metrics
+			if err := json.Unmarshal(data, &metric); err != nil {
+				t.Fatal(err)
+			}
+			if metric.ID != "Temperature" || metric.MType != models.Gauge || metric.Value == nil || *metric.Value != 12.5 {
+				t.Errorf("unexpected gauge response: %s", data)
+			}
+		})
+	}
+}
+
+func TestNewHandler_RejectsTrailingJSONData(t *testing.T) {
+	tests := []struct{ name, path, body string }{
+		{"update with trailing text", "/update", `{"id":"Requests","type":"counter","delta":8} extra`},
+		{"value with second object", "/value", `{"id":"Requests","type":"counter"} {}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			storage := repository.NewMemStorage()
+			storage.AddCounter("Requests", 5)
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			NewHandler(storage, testLogger).ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", rec.Code)
+			}
+			if got, ok := storage.GetCounter("Requests"); !ok || got != 5 {
+				t.Errorf("Requests = (%d, %t), want (5, true)", got, ok)
+			}
+		})
+	}
+}
+
 func TestNewHandler_GetValue(t *testing.T) {
 	h := NewHandler(&storageSpy{
 		gaugeName:   "Temperature",
 		gaugeValue:  12.5,
 		counterName: "Requests",
-	})
+	}, testLogger)
 
 	tests := []struct {
 		name       string
@@ -136,7 +313,7 @@ func TestNewHandler_GetValue(t *testing.T) {
 }
 
 func TestNewHandler_EncodedMetricNames(t *testing.T) {
-	server := httptest.NewServer(NewHandler(repository.NewMemStorage()))
+	server := httptest.NewServer(NewHandler(repository.NewMemStorage(), testLogger))
 	defer server.Close()
 	client := server.Client()
 
@@ -193,7 +370,7 @@ func TestNewHandler_ListMetrics(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/", nil)
 			rec := httptest.NewRecorder()
-			NewHandler(&tt.spy).ServeHTTP(rec, req)
+			NewHandler(&tt.spy, testLogger).ServeHTTP(rec, req)
 
 			if got := rec.Code; got != http.StatusOK {
 				t.Fatalf("status = %d, want %d", got, http.StatusOK)
@@ -211,5 +388,53 @@ func TestNewHandler_ListMetrics(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCompressResponse_ExplicitWriteHeader(t *testing.T) {
+	const payload = `{"status":"ok"}`
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, payload)
+	})
+	server := httptest.NewServer(compressResponse(handler))
+	defer server.Close()
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	defer client.CloseIdleConnections()
+
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/update", bytes.NewReader([]byte(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got)
+	}
+	if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want %q", got, "gzip")
+	}
+
+	reader, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != payload {
+		t.Errorf("incorrect response: %s", data)
 	}
 }

@@ -17,6 +17,10 @@ cmd/agent/agent
 cmd/server/main
 cmd/server/server
 
+# Metric snapshots
+/metrics.json
+.metrics-*.tmp
+
 # Dependency directories (remove the comment below to include it)
 vendor/
 
