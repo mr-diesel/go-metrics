@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/mr-diesel/go-metrics/internal/compress"
@@ -38,6 +40,10 @@ type Storage interface {
 	AddCounter(name string, value int64) error
 	GetCounter(name string) (int64, bool)
 	Snapshot() (map[string]float64, map[string]int64)
+}
+
+type Pinger interface {
+	PingContext(ctx context.Context) error
 }
 
 type gzipResponseWriter struct {
@@ -79,7 +85,7 @@ func (g *gzipResponseWriter) initGzipWriter() {
 	}
 }
 
-func NewHandler(storage Storage, logger *slog.Logger) http.Handler {
+func NewHandler(storage Storage, pinger Pinger, logger *slog.Logger) http.Handler {
 	router := chi.NewRouter()
 	router.Use(WithRequestLogging(logger))
 	router.Use(routeByEscapedPath)
@@ -100,6 +106,8 @@ func NewHandler(storage Storage, logger *slog.Logger) http.Handler {
 
 	router.Get("/value/{type}/{name}", newValueHandler(storage))
 	router.Get("/", newListMetricsHandler(storage))
+
+	router.Get("/ping", newPingHandler(pinger))
 
 	return router
 }
@@ -175,6 +183,26 @@ func newListMetricsHandler(storage Storage) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write(page.Bytes())
+	}
+}
+
+func newPingHandler(pinger Pinger) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+
+		if pinger == nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+
+		err := pinger.PingContext(ctx)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
 	}
 }
 

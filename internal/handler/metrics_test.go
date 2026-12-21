@@ -15,6 +15,7 @@ import (
 
 	models "github.com/mr-diesel/go-metrics/internal/model"
 	"github.com/mr-diesel/go-metrics/internal/repository"
+	"go.uber.org/mock/gomock"
 )
 
 var testLogger = slog.New(slog.DiscardHandler)
@@ -90,7 +91,7 @@ func TestNewHandler_UpdateMetric(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			spy := &storageSpy{}
-			h := NewHandler(spy, testLogger)
+			h := NewHandler(spy, nil, testLogger)
 			req := httptest.NewRequest(tt.method, tt.path, nil)
 			req.Header.Set("Content-Type", "text/plain")
 			rec := httptest.NewRecorder()
@@ -129,7 +130,7 @@ func TestNewHandler_StorageError(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body))
 			req.Header.Set("Content-Type", tt.contentType)
 			rec := httptest.NewRecorder()
-			NewHandler(spy, testLogger).ServeHTTP(rec, req)
+			NewHandler(spy, nil, testLogger).ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusInternalServerError {
 				t.Errorf("status = %d, want 500", rec.Code)
@@ -144,7 +145,7 @@ func TestNewHandler_JSONRoutes(t *testing.T) {
 		{"/update/", "/value"},
 	} {
 		t.Run(tt.updatePath+" then "+tt.valuePath, func(t *testing.T) {
-			h := NewHandler(repository.NewMemStorage(), testLogger)
+			h := NewHandler(repository.NewMemStorage(), nil, testLogger)
 			post := func(path, body string) *httptest.ResponseRecorder {
 				t.Helper()
 				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
@@ -193,7 +194,7 @@ func TestNewHandler_Gzip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	server := httptest.NewServer(NewHandler(repository.NewMemStorage(), testLogger))
+	server := httptest.NewServer(NewHandler(repository.NewMemStorage(), nil, testLogger))
 	defer server.Close()
 	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
 	defer client.CloseIdleConnections()
@@ -266,7 +267,7 @@ func TestNewHandler_RejectsTrailingJSONData(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body))
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
-			NewHandler(storage, testLogger).ServeHTTP(rec, req)
+			NewHandler(storage, nil, testLogger).ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Errorf("status = %d, want 400", rec.Code)
@@ -283,7 +284,7 @@ func TestNewHandler_GetValue(t *testing.T) {
 		gaugeName:   "Temperature",
 		gaugeValue:  12.5,
 		counterName: "Requests",
-	}, testLogger)
+	}, nil, testLogger)
 
 	tests := []struct {
 		name       string
@@ -313,7 +314,7 @@ func TestNewHandler_GetValue(t *testing.T) {
 }
 
 func TestNewHandler_EncodedMetricNames(t *testing.T) {
-	server := httptest.NewServer(NewHandler(repository.NewMemStorage(), testLogger))
+	server := httptest.NewServer(NewHandler(repository.NewMemStorage(), nil, testLogger))
 	defer server.Close()
 	client := server.Client()
 
@@ -370,7 +371,7 @@ func TestNewHandler_ListMetrics(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/", nil)
 			rec := httptest.NewRecorder()
-			NewHandler(&tt.spy, testLogger).ServeHTTP(rec, req)
+			NewHandler(&tt.spy, nil, testLogger).ServeHTTP(rec, req)
 
 			if got := rec.Code; got != http.StatusOK {
 				t.Fatalf("status = %d, want %d", got, http.StatusOK)
@@ -436,5 +437,43 @@ func TestCompressResponse_ExplicitWriteHeader(t *testing.T) {
 	}
 	if string(data) != payload {
 		t.Errorf("incorrect response: %s", data)
+	}
+}
+
+func TestNewHandler_Ping(t *testing.T) {
+	tests := []struct {
+		name       string
+		configured bool
+		pingErr    error
+		wantStatus int
+	}{
+		{"database not configured", false, nil, http.StatusInternalServerError},
+		{"database unavailable", true, errors.New("connection failed"), http.StatusInternalServerError},
+		{"database is accessible", true, nil, http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var pinger Pinger
+
+			if tt.configured {
+				ctrl := gomock.NewController(t)
+				mock := NewMockPinger(ctrl)
+
+				mock.EXPECT().
+					PingContext(gomock.Any()).
+					Return(tt.pingErr)
+
+				pinger = mock
+			}
+			spy := &storageSpy{}
+			h := NewHandler(spy, pinger, testLogger)
+			req := httptest.NewRequest(http.MethodGet, "/ping", nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if got := rec.Code; got != tt.wantStatus {
+				t.Errorf("status = %d, want %d", got, tt.wantStatus)
+			}
+		})
 	}
 }
