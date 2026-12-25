@@ -35,11 +35,11 @@ var metricsPage = template.Must(template.New("metrics").Parse(`<!doctype html>
 var errInvalidMetric = errors.New("invalid metric")
 
 type Storage interface {
-	SetGauge(name string, value float64) error
-	GetGauge(name string) (float64, bool)
-	AddCounter(name string, value int64) error
-	GetCounter(name string) (int64, bool)
-	Snapshot() (map[string]float64, map[string]int64)
+	SetGauge(ctx context.Context, name string, value float64) error
+	GetGauge(ctx context.Context, name string) (float64, bool, error)
+	AddCounter(ctx context.Context, name string, value int64) (int64, error)
+	GetCounter(ctx context.Context, name string) (int64, bool, error)
+	Snapshot(ctx context.Context) (map[string]float64, map[string]int64, error)
 }
 
 type Pinger interface {
@@ -128,7 +128,7 @@ func newUpdateHandler(storage Storage, logger *slog.Logger) http.HandlerFunc {
 			return
 		}
 
-		err := updateMetric(storage, metricType, name, rawValue)
+		err := updateMetric(r.Context(), storage, metricType, name, rawValue)
 		if err != nil {
 			if errors.Is(err, errInvalidMetric) {
 				w.WriteHeader(http.StatusBadRequest)
@@ -148,7 +148,11 @@ func newValueHandler(storage Storage) http.HandlerFunc {
 		name := decodedPathParam(r, "name")
 		switch metricType {
 		case models.Counter:
-			value, ok := storage.GetCounter(name)
+			value, ok, err := storage.GetCounter(r.Context(), name)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -156,7 +160,11 @@ func newValueHandler(storage Storage) http.HandlerFunc {
 
 			io.WriteString(w, strconv.FormatInt(value, 10))
 		case models.Gauge:
-			value, ok := storage.GetGauge(name)
+			value, ok, err := storage.GetGauge(r.Context(), name)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -174,8 +182,13 @@ func newListMetricsHandler(storage Storage) http.HandlerFunc {
 			Gauges   map[string]float64
 			Counters map[string]int64
 		}
-		data.Gauges, data.Counters = storage.Snapshot()
+		var err error
 
+		data.Gauges, data.Counters, err = storage.Snapshot(r.Context())
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		var page bytes.Buffer
 		if err := metricsPage.Execute(&page, data); err != nil {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -237,7 +250,7 @@ func newUpdateJSONHandler(storage Storage, logger *slog.Logger) http.HandlerFunc
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if err := storage.SetGauge(metric.ID, *metric.Value); err != nil {
+			if err := storage.SetGauge(r.Context(), metric.ID, *metric.Value); err != nil {
 				writeStorageError(w, metric.ID, err, logger)
 				return
 			}
@@ -247,13 +260,9 @@ func newUpdateJSONHandler(storage Storage, logger *slog.Logger) http.HandlerFunc
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if err := storage.AddCounter(metric.ID, *metric.Delta); err != nil {
+			value, err := storage.AddCounter(r.Context(), metric.ID, *metric.Delta)
+			if err != nil {
 				writeStorageError(w, metric.ID, err, logger)
-				return
-			}
-			value, ok := storage.GetCounter(metric.ID)
-			if !ok {
-				w.WriteHeader(http.StatusNotFound)
 				return
 			}
 			metric.Delta = &value
@@ -290,7 +299,11 @@ func newValueJSONHandler(storage Storage) http.HandlerFunc {
 
 		switch metric.MType {
 		case models.Gauge:
-			value, ok := storage.GetGauge(metric.ID)
+			value, ok, err := storage.GetGauge(r.Context(), metric.ID)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -298,7 +311,11 @@ func newValueJSONHandler(storage Storage) http.HandlerFunc {
 			metric.Value = &value
 
 		case models.Counter:
-			value, ok := storage.GetCounter(metric.ID)
+			value, ok, err := storage.GetCounter(r.Context(), metric.ID)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -390,20 +407,21 @@ func decodedPathParam(r *http.Request, key string) string {
 	return value
 }
 
-func updateMetric(storage Storage, metricType, name, rawValue string) error {
+func updateMetric(ctx context.Context, storage Storage, metricType, name, rawValue string) error {
 	switch metricType {
 	case models.Gauge:
 		value, err := strconv.ParseFloat(rawValue, 64)
 		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 			return errInvalidMetric
 		}
-		return storage.SetGauge(name, value)
+		return storage.SetGauge(ctx, name, value)
 	case models.Counter:
 		value, err := strconv.ParseInt(rawValue, 10, 64)
 		if err != nil {
 			return errInvalidMetric
 		}
-		return storage.AddCounter(name, value)
+		_, err = storage.AddCounter(ctx, name, value)
+		return err
 	default:
 		return errInvalidMetric
 	}

@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,7 +40,10 @@ func NewFileStorage(fileStoragePath string, storeInterval time.Duration, restore
 }
 
 func (m *MemStorage) Save(filename string) error {
-	gauges, counters := m.Snapshot()
+	gauges, counters, err := m.Snapshot(context.Background())
+	if err != nil {
+		return err
+	}
 	return saveSnapshot(filename, gauges, counters)
 }
 
@@ -98,20 +102,21 @@ func (m *MemStorage) restoreSnapshot(data []byte) error {
 		return err
 	}
 	storage := NewMemStorage()
+	ctx := context.Background()
 	for _, metric := range metrics {
 		switch metric.MType {
 		case models.Gauge:
 			if metric.Value == nil {
 				return fmt.Errorf("missing value for gauge %s", metric.ID)
 			}
-			if err := storage.SetGauge(metric.ID, *metric.Value); err != nil {
+			if err := storage.SetGauge(ctx, metric.ID, *metric.Value); err != nil {
 				return err
 			}
 		case models.Counter:
 			if metric.Delta == nil {
 				return fmt.Errorf("missing delta for counter %s", metric.ID)
 			}
-			if err := storage.AddCounter(metric.ID, *metric.Delta); err != nil {
+			if _, err := storage.AddCounter(ctx, metric.ID, *metric.Delta); err != nil {
 				return err
 			}
 		default:

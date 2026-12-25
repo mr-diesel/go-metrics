@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"flag"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"github.com/mr-diesel/go-metrics/internal/config"
 	"github.com/mr-diesel/go-metrics/internal/handler"
 	"github.com/mr-diesel/go-metrics/internal/repository"
+	"github.com/mr-diesel/go-metrics/migrations"
 )
 
 func main() {
@@ -24,7 +26,7 @@ func run() int {
 
 	addr := flag.String("a", "localhost:8080", "HTTP server address")
 	storeSeconds := flag.Int64("i", 300, "store interval in seconds")
-	fileStoragePath := flag.String("f", "metrics.json", "file storage path")
+	fileStoragePath := flag.String("f", "", "file storage path")
 	restore := flag.Bool("r", true, "restore metrics on startup")
 	databaseDSN := flag.String("d", "", "database connection string")
 	flag.Parse()
@@ -55,7 +57,16 @@ func run() int {
 		return 1
 	}
 
-	var pinger handler.Pinger
+	const maxIntervalSeconds = math.MaxInt64 / int64(time.Second)
+	if *storeSeconds < 0 || *storeSeconds > maxIntervalSeconds {
+		logger.Error("invalid -i: store interval out of range", "seconds", *storeSeconds, "min", 0, "max", maxIntervalSeconds)
+		return 1
+	}
+
+	var (
+		pinger  handler.Pinger
+		storage handler.Storage
+	)
 	if *databaseDSN != "" {
 		db, err := sql.Open("pgx", *databaseDSN)
 		if err != nil {
@@ -63,23 +74,24 @@ func run() int {
 			return 1
 		}
 		defer db.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err = migrations.Up(ctx, db)
+		cancel()
+		if err != nil {
+			logger.Error("Failed to apply migrations", "error", err)
+			return 1
+		}
+
 		pinger = db
-	}
-
-	const maxIntervalSeconds = math.MaxInt64 / int64(time.Second)
-	if *storeSeconds < 0 || *storeSeconds > maxIntervalSeconds {
-		logger.Error("invalid -i: store interval out of range", "seconds", *storeSeconds, "min", 0, "max", maxIntervalSeconds)
-		return 1
-	}
-	if *fileStoragePath == "" {
-		logger.Error("file storage path (-f or FILE_STORAGE_PATH) cannot be empty")
-		return 1
-	}
-
-	storage, err := repository.NewFileStorage(*fileStoragePath, time.Duration(*storeSeconds)*time.Second, *restore, logger)
-	if err != nil {
-		logger.Error(err.Error())
-		return 1
+		storage = repository.NewPostgresStorage(db)
+	} else if *fileStoragePath != "" {
+		storage, err = repository.NewFileStorage(*fileStoragePath, time.Duration(*storeSeconds)*time.Second, *restore, logger)
+		if err != nil {
+			logger.Error(err.Error())
+			return 1
+		}
+	} else {
+		storage = repository.NewMemStorage()
 	}
 
 	metricsHandler := handler.NewHandler(storage, pinger, logger)

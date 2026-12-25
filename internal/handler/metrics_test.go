@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,38 +26,43 @@ type storageSpy struct {
 	gaugeValue   float64
 	counterName  string
 	counterValue int64
+	counterReads int
 	writeErr     error
 }
 
-func (s *storageSpy) SetGauge(name string, value float64) error {
+func (s *storageSpy) SetGauge(_ context.Context, name string, value float64) error {
 	s.gaugeName = name
 	s.gaugeValue = value
 	return s.writeErr
 }
 
-func (s *storageSpy) GetGauge(name string) (float64, bool) {
+func (s *storageSpy) GetGauge(_ context.Context, name string) (float64, bool, error) {
 	if s.gaugeName == name {
-		return s.gaugeValue, true
+		return s.gaugeValue, true, nil
 	}
 
-	return 0, false
+	return 0, false, nil
 }
 
-func (s *storageSpy) AddCounter(name string, value int64) error {
+func (s *storageSpy) AddCounter(_ context.Context, name string, value int64) (int64, error) {
+	if s.writeErr != nil {
+		return 0, s.writeErr
+	}
 	s.counterName = name
-	s.counterValue = value
-	return s.writeErr
+	s.counterValue += value
+	return s.counterValue, nil
 }
 
-func (s *storageSpy) GetCounter(name string) (int64, bool) {
+func (s *storageSpy) GetCounter(_ context.Context, name string) (int64, bool, error) {
+	s.counterReads++
 	if s.counterName == name {
-		return s.counterValue, true
+		return s.counterValue, true, nil
 	}
 
-	return 0, false
+	return 0, false, nil
 }
 
-func (s *storageSpy) Snapshot() (map[string]float64, map[string]int64) {
+func (s *storageSpy) Snapshot(_ context.Context) (map[string]float64, map[string]int64, error) {
 	gauges := make(map[string]float64)
 	counters := make(map[string]int64)
 	if s.gaugeName != "" {
@@ -65,7 +71,7 @@ func (s *storageSpy) Snapshot() (map[string]float64, map[string]int64) {
 	if s.counterName != "" {
 		counters[s.counterName] = s.counterValue
 	}
-	return gauges, counters
+	return gauges, counters, nil
 }
 
 func TestNewHandler_UpdateMetric(t *testing.T) {
@@ -136,6 +142,39 @@ func TestNewHandler_StorageError(t *testing.T) {
 				t.Errorf("status = %d, want 500", rec.Code)
 			}
 		})
+	}
+}
+
+func TestNewHandler_UpdateCounterWithoutRead(t *testing.T) {
+	spy := &storageSpy{counterName: "Requests", counterValue: 5}
+	req := httptest.NewRequest(http.MethodPost, "/update", strings.NewReader(`{"id":"Requests","type":"counter","delta":3}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	NewHandler(spy, nil, testLogger).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || spy.counterReads != 0 {
+		t.Fatalf("status = %d, GetCounter calls = %d, want 200 and 0", rec.Code, spy.counterReads)
+	}
+	var metric models.Metrics
+	if err := json.Unmarshal(rec.Body.Bytes(), &metric); err != nil {
+		t.Fatal(err)
+	}
+	if metric.Delta == nil || *metric.Delta != 8 {
+		t.Errorf("expected total 8, got %s", rec.Body.String())
+	}
+}
+
+func TestNewHandler_CanceledCounterUpdate(t *testing.T) {
+	storage := repository.NewMemStorage()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	body := strings.NewReader(`{"id":"PollCount","type":"counter","delta":5}`)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/update", body)
+	req.Header.Set("Content-Type", "application/json")
+	NewHandler(storage, nil, testLogger).ServeHTTP(httptest.NewRecorder(), req)
+
+	if _, ok, err := storage.GetCounter(t.Context(), "PollCount"); err != nil || ok {
+		t.Errorf("GetCounter after cancellation: exists = %t, err = %v, want false, nil", ok, err)
 	}
 }
 
@@ -263,7 +302,9 @@ func TestNewHandler_RejectsTrailingJSONData(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			storage := repository.NewMemStorage()
-			storage.AddCounter("Requests", 5)
+			if _, err := storage.AddCounter(t.Context(), "Requests", 5); err != nil {
+				t.Fatal(err)
+			}
 			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body))
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
@@ -272,8 +313,8 @@ func TestNewHandler_RejectsTrailingJSONData(t *testing.T) {
 			if rec.Code != http.StatusBadRequest {
 				t.Errorf("status = %d, want 400", rec.Code)
 			}
-			if got, ok := storage.GetCounter("Requests"); !ok || got != 5 {
-				t.Errorf("Requests = (%d, %t), want (5, true)", got, ok)
+			if got, ok, err := storage.GetCounter(t.Context(), "Requests"); err != nil || !ok || got != 5 {
+				t.Errorf("Requests = (%d, %t, %v), want (5, true, nil)", got, ok, err)
 			}
 		})
 	}
